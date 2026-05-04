@@ -266,3 +266,198 @@ class findFaceGetPulse:
             # Draw BPM estimate with outline
             draw_text_with_outline(self.frame_out, text,
                        (int(x - w / 2), int(y)), font, font_scale_status, text_color, outline_color, text_thickness, outline_thickness)
+
+
+class findChestGetBreathing:
+    """Estimate breathing rate from chest motion using optical flow."""
+
+    def __init__(self, resp_bpm_limits: List[int] = None, feature_refresh_interval: int = 20,
+                 min_track_points: int = 20, chest_offset_ratio: float = 2.0,
+                 chest_width_scale: float = 1.2, chest_height_scale: float = 1.0):
+        if resp_bpm_limits is None:
+            resp_bpm_limits = [6, 30]
+
+        self.frame_in = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.frame_out = np.zeros((10, 10, 3), dtype=np.uint8)
+        self.gray = np.zeros((10, 10), dtype=np.uint8)
+
+        self.resp_bpm_limits = resp_bpm_limits
+        self.feature_refresh_interval = feature_refresh_interval
+        self.min_track_points = min_track_points
+        self.chest_offset_ratio = chest_offset_ratio
+        self.chest_width_scale = chest_width_scale
+        self.chest_height_scale = chest_height_scale
+
+        self.buffer_size = 300
+        self.t0 = time.time()
+        self.times: List[float] = []
+        self.samples: List[float] = []
+        self.filtered_samples: List[float] = []
+        self.freqs: np.ndarray = np.array([])
+        self.fft: np.ndarray = np.array([])
+        self.brpm = 0.0
+        self.confidence = 0.0
+        self.status = "Acquiring"
+
+        dpath = resource_path("haarcascade_frontalface_alt.xml")
+        self.face_cascade = cv2.CascadeClassifier(dpath)
+        self.find_faces = True
+        self.face_rect = [1, 1, 2, 2]
+        self.chest_rect = [1, 1, 2, 2]
+
+        self.prev_gray: Optional[np.ndarray] = None
+        self.track_points: Optional[np.ndarray] = None
+        self.frame_idx = 0
+
+    def find_faces_toggle(self) -> bool:
+        self.find_faces = not self.find_faces
+        if self.find_faces:
+            self.prev_gray = None
+            self.track_points = None
+            self.samples = []
+            self.filtered_samples = []
+            self.times = []
+        return self.find_faces
+
+    def _clip_rect(self, rect: List[int], shape: Tuple[int, int]) -> List[int]:
+        h, w = shape
+        x, y, rw, rh = rect
+        x = max(0, min(x, w - 1))
+        y = max(0, min(y, h - 1))
+        rw = max(1, min(rw, w - x))
+        rh = max(1, min(rh, h - y))
+        return [x, y, rw, rh]
+
+    def get_chest_coord(self) -> List[int]:
+        x, y, w, h = self.face_rect
+        cx = int(x + 0.5 * w)
+        cy = int(y + self.chest_offset_ratio * h)
+        cw = int(self.chest_width_scale * w)
+        ch = int(self.chest_height_scale * h)
+        rect = [int(cx - cw / 2), int(cy - ch / 2), cw, ch]
+        return self._clip_rect(rect, self.gray.shape)
+
+    def _init_track_points(self) -> None:
+        x, y, w, h = self.chest_rect
+        roi = self.gray[y:y + h, x:x + w]
+        points = cv2.goodFeaturesToTrack(roi, maxCorners=120, qualityLevel=0.01,
+                                         minDistance=5, blockSize=7)
+        if points is None:
+            self.track_points = None
+            return
+        points[:, 0, 0] += x
+        points[:, 0, 1] += y
+        self.track_points = points
+
+    def _bandpass_like(self, signal: np.ndarray, fps: float) -> np.ndarray:
+        centered = signal - np.mean(signal)
+        if len(centered) < 8:
+            return centered
+        window = max(3, int(0.2 * fps))
+        if window % 2 == 0:
+            window += 1
+        kernel = np.ones(window, dtype=np.float64) / window
+        low = np.convolve(centered, kernel, mode="same")
+        high = centered - low
+        smooth_window = max(3, int(0.6 * fps))
+        if smooth_window % 2 == 0:
+            smooth_window += 1
+        smooth = np.convolve(high, np.ones(smooth_window) / smooth_window, mode="same")
+        return smooth
+
+    def _estimate_brpm(self) -> None:
+        L = len(self.samples)
+        if L < 30:
+            self.status = "Acquiring"
+            return
+        times = np.array(self.times[-self.buffer_size:])
+        signal = np.array(self.samples[-self.buffer_size:])
+        fps = float(len(times)) / max(1e-6, (times[-1] - times[0]))
+        even_times = np.linspace(times[0], times[-1], len(times))
+        interp = np.interp(even_times, times, signal)
+        filt = self._bandpass_like(interp, fps)
+        self.filtered_samples = filt.tolist()
+
+        tapered = np.hamming(len(filt)) * (filt - np.mean(filt))
+        raw = np.fft.rfft(tapered)
+        power = np.abs(raw)
+        freqs_hz = float(fps) / len(filt) * np.arange(len(filt) // 2 + 1)
+        freqs_bpm = freqs_hz * 60.0
+        lo, hi = self.resp_bpm_limits
+        idx = np.where((freqs_bpm >= lo) & (freqs_bpm <= hi))[0]
+        if idx.size == 0:
+            self.status = "Low confidence"
+            return
+        band = power[idx]
+        self.freqs = freqs_bpm[idx]
+        self.fft = band
+        peak_i = int(np.argmax(band))
+        peak = float(band[peak_i])
+        noise = float(np.median(band) + 1e-6)
+        self.confidence = min(1.0, max(0.0, (peak / noise - 1.0) / 8.0))
+        if self.confidence < 0.2:
+            self.status = "Low confidence"
+            return
+        self.brpm = float(self.freqs[peak_i])
+        self.status = "Stable"
+
+    def run(self, cam: int) -> None:
+        self.frame_idx += 1
+        self.frame_out = self.frame_in.copy()
+        self.gray = cv2.equalizeHist(cv2.cvtColor(self.frame_in, cv2.COLOR_BGR2GRAY))
+
+        if self.find_faces:
+            self.samples = []
+            self.filtered_samples = []
+            self.times = []
+            self.prev_gray = None
+            self.track_points = None
+            detected = list(self.face_cascade.detectMultiScale(self.gray, scaleFactor=1.3,
+                                                               minNeighbors=4, minSize=(50, 50),
+                                                               flags=cv2.CASCADE_SCALE_IMAGE))
+            if len(detected) > 0:
+                detected.sort(key=lambda a: a[-1] * a[-2])
+                self.face_rect = list(detected[-1])
+            self.chest_rect = self.get_chest_coord()
+            x, y, w, h = self.face_rect
+            cv2.rectangle(self.frame_out, (x, y), (x + w, y + h), (255, 0, 0), 1)
+            cx, cy, cw, ch = self.chest_rect
+            cv2.rectangle(self.frame_out, (cx, cy), (cx + cw, cy + ch), (255, 255, 0), 1)
+            cv2.putText(self.frame_out, f"Press 'S' to lock chest ROI (cam {cam})", (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+            return
+
+        self.times.append(time.time() - self.t0)
+        self.chest_rect = self.get_chest_coord()
+        x, y, w, h = self.chest_rect
+        cv2.rectangle(self.frame_out, (x, y), (x + w, y + h), (255, 255, 0), 1)
+
+        if self.prev_gray is None or self.track_points is None or self.frame_idx % self.feature_refresh_interval == 0 or len(self.track_points) < self.min_track_points:
+            self._init_track_points()
+            self.prev_gray = self.gray.copy()
+
+        motion_sample = 0.0
+        if self.track_points is not None and self.prev_gray is not None:
+            next_pts, st, _err = cv2.calcOpticalFlowPyrLK(self.prev_gray, self.gray, self.track_points, None)
+            if next_pts is not None and st is not None:
+                good_new = next_pts[st.flatten() == 1]
+                good_old = self.track_points[st.flatten() == 1]
+                if len(good_new) > 0:
+                    dy = good_new[:, 1] - good_old[:, 1]
+                    motion_sample = float(np.median(dy))
+                    for pt in good_new[:60]:
+                        cv2.circle(self.frame_out, (int(pt[0]), int(pt[1])), 1, (0, 255, 255), -1)
+                    self.track_points = good_new.reshape(-1, 1, 2)
+                else:
+                    self.track_points = None
+
+        self.prev_gray = self.gray.copy()
+        self.samples.append(motion_sample)
+        if len(self.samples) > self.buffer_size:
+            self.samples = self.samples[-self.buffer_size:]
+            self.times = self.times[-self.buffer_size:]
+
+        self._estimate_brpm()
+        text = f"Resp: {self.brpm:.1f} BrPM (conf {self.confidence:.2f}) - {self.status}"
+        cv2.putText(self.frame_out, text, (10, 25), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (255, 255, 255), 1, cv2.LINE_AA)
