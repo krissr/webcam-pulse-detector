@@ -1,5 +1,5 @@
 from lib.device import Camera
-from lib.processors import findFaceGetPulse # Updated import
+from lib.processors import findFaceGetPulse, findChestGetBreathing
 from lib.interface import plotXY, imshow, waitKey, destroyWindow
 from cv2 import moveWindow
 import argparse
@@ -56,13 +56,19 @@ class getPulseApp:
         # This is designed to handle all image & signal analysis,
         # such as face detection, forehead isolation, time series collection,
         # heart-beat detection, etc.
-        self.processor = findFaceGetPulse(bpm_limits=[50, 160],
-                                         data_spike_limit=2500.,
-                                         face_detector_smoothness=10.)
+        if args.mode == "breath":
+            self.processor = findChestGetBreathing(resp_bpm_limits=[6, 30])
+            self.plot_title = "Breathing display - motion signal (top) and PSD (bottom)"
+        else:
+            self.processor = findFaceGetPulse(bpm_limits=[50, 160],
+                                             data_spike_limit=2500.,
+                                             face_detector_smoothness=10.)
+            self.plot_title = "Data display - raw signal (top) and PSD (bottom)"
 
         # Init parameters for the cardiac data plot
         self.bpm_plot = False
-        self.plot_title = "Data display - raw signal (top) and PSD (bottom)"
+        if not hasattr(self, "plot_title"):
+            self.plot_title = "Data display - raw signal (top) and PSD (bottom)"
 
         # Maps keystrokes to specified methods
         # (A GUI window must have focus for these to work)
@@ -184,13 +190,16 @@ class getPulseApp:
 
         # Send data via UDP if enabled
         if self.send_udp:
-            self.sock.sendto(f"{self.processor.bpm}".encode('utf-8'), self.udp)
+            value = self.processor.bpm if hasattr(self.processor, "bpm") else self.processor.brpm
+            self.sock.sendto(f"{value}".encode('utf-8'), self.udp)
 
         # Handle any key presses
         self.key_handler()
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Webcam pulse detector.')
+    parser.add_argument('--mode', default='pulse', choices=['pulse', 'breath'],
+                       help='processing mode: pulse (forehead rPPG) or breath (chest motion)')
     # Serial port arguments removed
     parser.add_argument('--udp', default=None,
                        help='udp address:port destination for bpm data')
